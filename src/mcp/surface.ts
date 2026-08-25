@@ -73,6 +73,11 @@ const FALLBACK_DAILY_OPS: readonly string[] = [
   'get_agent_job',
 ];
 
+// Source-owned image transport is a first-class page capability. Keep both
+// halves on starter so an agent can round-trip pixels without widening its
+// client to the full administrative surface.
+const IMAGE_TRANSPORT_OPS: readonly string[] = ['put_image', 'get_image'];
+
 /**
  * The 'starter' surface membership set (WP4). Composed PROGRAMMATICALLY —
  * the verb slice is a spread of VERB_NAMES (ENG-1: post-#4028 that is SEVEN
@@ -87,6 +92,7 @@ const FALLBACK_DAILY_OPS: readonly string[] = [
 export const STARTER_OPS: ReadonlySet<string> = new Set([
   ...VERB_NAMES,
   ...FALLBACK_DAILY_OPS,
+  ...IMAGE_TRANSPORT_OPS,
   'whoami',
   'request_tools',
   // [EV8] capture joins as a DIRECT literal — deliberately NOT via
@@ -111,6 +117,7 @@ export const ALWAYS_INCLUDED_STARTER_OPS: ReadonlySet<string> = new Set([
   'request_tools',
   'submit_agent',
   'get_agent_job',
+  ...IMAGE_TRANSPORT_OPS,
   // [EV8] capture is contract-bearing on the starter lanes (the retired FAQ
   // points agents at it) — usage-driven re-derivation must never propose
   // evicting it as a zero-usage newcomer.

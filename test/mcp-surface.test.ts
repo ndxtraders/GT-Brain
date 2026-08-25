@@ -88,6 +88,8 @@ describe('STARTER_OPS (WP4)', () => {
     // FOV-4: the agent lane must not strand agent-scope clients.
     expect(STARTER_OPS.has('submit_agent')).toBe(true);
     expect(STARTER_OPS.has('get_agent_job')).toBe(true);
+    expect(STARTER_OPS.has('put_image')).toBe(true);
+    expect(STARTER_OPS.has('get_image')).toBe(true);
     expect(STARTER_OPS.has('whoami')).toBe(true);
     // D4: request_tools is listed on starter (+full) …
     expect(STARTER_OPS.has('request_tools')).toBe(true);
