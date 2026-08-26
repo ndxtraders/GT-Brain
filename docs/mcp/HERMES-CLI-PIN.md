@@ -12,10 +12,14 @@ file, the workflow pins, and the affected assertions together.
   version stamp; CI installs the RELEASE TAG `v2026.8.3` = commit `3c27eb62` — the two
   differ by post-release main commits, same declared version. If a CI door run ever
   diverges from these notes, re-observe against the tag checkout.)
-- Installer sha256: `868ed3a91e0fabbff6d7418b3ede82bf4833652ec4e77196a42852fb35a9e5b9`
-  (refreshed 2026-08-15: upstream installer drifted past the prior pin —
-  reviewed; the `--commit` payload-pin path the door depends on is intact,
-  and the payload pins (tag+commit) are unchanged)
+- Installer sha256: `c0380bc1f78d3d662a77663ce20cc17e14cbc4bec35e61ab7a33bac5f3afed2d`
+  (refreshed 2026-08-25: upstream installer drifted again past the 2026-08-15
+  pin — reviewed the fetched script in full: the `--branch`/`--commit`/
+  `--force-commit` payload-pin flags the door depends on are intact, the
+  outbound host set is the expected toolchain (github, nousresearch, astral/uv,
+  nodejs, pypi, npmmirror), no eval/base64 obfuscation, sudo limited to distro
+  git/package installs; the payload pins (tag+commit) are unchanged, so the
+  installed CODE was never unpinned — only the bootstrap script moved)
   (download https://hermes-agent.nousresearch.com/install.sh to a file first; verify; then run)
 - Installer flags used: `--skip-setup --non-interactive`; binary lands at `~/.local/bin/hermes`
 - Python 3.11.15 via uv
@@ -96,9 +100,15 @@ non-interactive. `hermes cron tick` = run due jobs once and exit. `hermes cron l
   `git -C ~/.hermes/hermes-agent rev-parse HEAD` and loud-fails on any mismatch, so an
   installer that silently ignores unknown flags (or a moved checkout layout) can never
   run unpinned upstream code on a runner that later holds secrets.
-- `HERMES_INSTALL_SHA256: "868ed3a91e0fabbff6d7418b3ede82bf4833652ec4e77196a42852fb35a9e5b9"`
+- `HERMES_INSTALL_SHA256: "c0380bc1f78d3d662a77663ce20cc17e14cbc4bec35e61ab7a33bac5f3afed2d"`
 - Door test asserts `hermes --version` output contains `v$HERMES_VERSION` when the env var is set.
 - `hermes --version` output shape: `Hermes Agent v0.20.0 (2026.8.3)` + install dir + python lines.
+- Missing-secret posture is SPLIT by trigger: on `pull_request` the paid leg is
+  a VISIBLE SKIP (warning + job summary; installer digest, payload, and version
+  pins still verified — neither a fork nor a branch PR author can fix repo
+  secrets, and a permanently-red door trains reviewers to ignore it). The
+  nightly schedule and `workflow_dispatch` stay loud-fail so the owner sees red
+  until `gh secret set ANTHROPIC_API_KEY` runs.
 
 ## Multi-provider 401 gotcha (door hermeticity)
 With `model.default` pinned to `anthropic/*` but a SECOND provider key visible (env or

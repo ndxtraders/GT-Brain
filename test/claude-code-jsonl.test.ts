@@ -361,3 +361,84 @@ describe('confineTranscriptPath — cross-OS WSL translation (#4522)', () => {
     expect(r).toEqual({ ok: false, reason: 'symlink' });
   });
 });
+
+describe('tool calls carry their turn position', () => {
+  /** The receipt hashes the corpus it wrote, and in remainder mode that
+   * corpus is only the post-boundary tail. The tool calls were the whole
+   * parsed window, so content_hash and tool_calls_json could describe
+   * different spans of the same session. Positions make them alignable. */
+  function fixture(): string {
+    const dir = mkdtempSync(join(tmpdir(), 'gbrain-span-'));
+    tmp = dir;
+    const line = (o: unknown) => JSON.stringify(o);
+    writeFileSync(join(dir, 't.jsonl'), [
+      line({ type: 'user', message: { role: 'user', content: 'first task' } }),
+      line({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'a1', name: 'Bash', input: { command: 'echo one' } }] } }),
+      line({ type: 'system', subtype: 'compact_boundary' }),
+      line({ type: 'user', message: { role: 'user', content: 'second task' } }),
+      line({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'b1', name: 'Bash', input: { command: 'echo two' } }] } }),
+    ].join('\n') + '\n', { mode: 0o600 });
+    return join(dir, 't.jsonl');
+  }
+
+  test('every tool call has a turn index, and the arrays stay parallel', () => {
+    const p = parseTranscript(fixture());
+    expect(p.toolCallTurnIndexes.length).toBe(p.toolCalls.length);
+    expect(p.toolCalls.length).toBeGreaterThan(0);
+    for (const i of p.toolCallTurnIndexes) expect(Number.isInteger(i)).toBe(true);
+  });
+
+  test('collectToolCalls:false skips collection entirely — turns unchanged, no tool data retained', () => {
+    const p = parseTranscript(fixture(), { collectToolCalls: false });
+    expect(p.toolCalls).toEqual([]);
+    expect(p.toolCallTurnIndexes).toEqual([]);
+    expect(p.turns.length).toBe(parseTranscript(fixture()).turns.length);
+  });
+
+  test('tool_result joins to its call by tool_use_id: ok mirrors is_error, internal id stripped', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gbrain-join-'));
+    tmp = dir;
+    const line = (o: unknown) => JSON.stringify(o);
+    const p = join(dir, 'j.jsonl');
+    writeFileSync(p, [
+      line({ type: 'assistant', message: { role: 'assistant', content: [
+        { type: 'tool_use', id: 'ok-1', name: 'Bash', input: { command: 'true' } },
+        { type: 'tool_use', id: 'bad-1', name: 'Bash', input: { command: 'false' } },
+        { type: 'tool_use', id: 'orphan-1', name: 'Read', input: { file_path: '/x' } },
+      ] } }),
+      // Results arrive in a LATER line than their calls — the join is post-parse.
+      line({ type: 'user', message: { role: 'user', content: [
+        { type: 'tool_result', tool_use_id: 'ok-1', content: 'fine' },
+        { type: 'tool_result', tool_use_id: 'bad-1', is_error: true, content: 'boom' },
+      ] } }),
+    ].join('\n') + '\n', { mode: 0o600 });
+    const r = parseTranscript(p);
+    expect(r.toolCalls).toHaveLength(3);
+    expect(r.toolCalls[0]).toEqual({ name: 'Bash', input: { command: 'true' }, result: { ok: true } });
+    expect(r.toolCalls[1]).toEqual({ name: 'Bash', input: { command: 'false' }, result: { ok: false } });
+    // No matching result seen → result omitted, never guessed.
+    expect(r.toolCalls[2]).toEqual({ name: 'Read', input: { file_path: '/x' } });
+    // The transcript-internal tool_use_id never reaches the public shape.
+    expect(JSON.stringify(r.toolCalls)).not.toContain('ok-1');
+  });
+
+  test('indexes are non-decreasing and bounded by the turn count', () => {
+    const p = parseTranscript(fixture());
+    const idx = p.toolCallTurnIndexes;
+    for (let i = 1; i < idx.length; i++) expect(idx[i]!).toBeGreaterThanOrEqual(idx[i - 1]!);
+    for (const i of idx) expect(i).toBeLessThanOrEqual(p.turns.length);
+  });
+
+  test('filtering by a boundary keeps only the calls in that span', () => {
+    const p = parseTranscript(fixture());
+    expect(p.boundaryTurnIndexes.length).toBeGreaterThan(0);
+    const start = p.boundaryTurnIndexes[p.boundaryTurnIndexes.length - 1]!;
+    const span = p.toolCalls.filter((_c, i) => (p.toolCallTurnIndexes[i] ?? 0) >= start);
+    // the post-boundary span must not carry the pre-boundary command
+    const cmds = span.map((c) => (c.input as { command?: string }).command);
+    expect(cmds).toContain('echo two');
+    expect(cmds).not.toContain('echo one');
+    // and the unfiltered set is strictly larger — proving the old behaviour differed
+    expect(span.length).toBeLessThan(p.toolCalls.length);
+  });
+});
