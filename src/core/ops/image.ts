@@ -1,16 +1,303 @@
 /**
- * Image-as-query operation cluster — pure move from operations.ts (v0.46.x
- * tranche 3): the v0.36 Phase 2 search_by_image op plus its cluster-local
- * budget/size config readers. Op const stays module-private;
+ * Image operation cluster: source-owned page images plus the v0.36 Phase 2
+ * search_by_image op and its cluster-local budget/size config readers.
+ * Operation constants stay module-private;
  * `imageOperations` below is spliced into the canonical `operations` array
  * in ../operations.ts at the cluster's original position (between the
  * search and tags spreads). Never import from '../operations.ts' here
  * (cycle).
  */
 
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { BrainEngine } from '../engine.ts';
-import type { Operation } from './contract.ts';
-import { resolveRequestedScope } from './context.ts';
+import { isDurabilityHardened, commitWriteThroughFile } from '../brain-repo-durability.ts';
+import { nativeImageResult } from '../native-image-result.ts';
+import { isWriteTargetContained } from '../path-confine.ts';
+import { resolveExcludePrivatePages, isPrivatePage } from '../search/private-visibility.ts';
+import { sniffContentType } from '../search/image-loader.ts';
+import { isValidSourceId, ALL_SOURCES } from '../source-id.ts';
+import { resolvePageWriteTarget } from '../write-through.ts';
+import { OperationError } from './contract.ts';
+import type { Operation, OperationContext } from './contract.ts';
+import {
+  enforceClientSlugFence,
+  enforceSubagentSlugFence,
+  resolveRequestedScope,
+  validateFilename,
+  validatePageSlug,
+} from './context.ts';
+
+const OWNED_IMAGE_MAX_BYTES = 8 * 1024 * 1024;
+const IMAGE_EXTENSIONS: Readonly<Record<string, 'image/png' | 'image/jpeg' | 'image/webp'>> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+};
+
+function imageSourceId(ctx: OperationContext, raw: unknown, mode: 'read' | 'write'): string {
+  let sourceId = ctx.sourceId;
+  if (raw !== undefined && raw !== null) {
+    if (typeof raw !== 'string' || raw === ALL_SOURCES || !isValidSourceId(raw)) {
+      throw new OperationError(
+        'invalid_params',
+        `${mode === 'write' ? 'put_image' : 'get_image'}: source_id must name exactly one registered source`,
+      );
+    }
+    sourceId = raw;
+  }
+
+  if (ctx.remote !== false) {
+    if (mode === 'write') {
+      const authority = ctx.auth?.sourceId ?? ctx.sourceId;
+      if (sourceId !== authority) {
+        throw new OperationError('permission_denied', `source '${sourceId}' is outside your write authority`);
+      }
+    } else {
+      const allowed = ctx.auth?.allowedSources;
+      const scalar = ctx.auth?.sourceId ?? ctx.sourceId;
+      if (allowed && allowed.length > 0 ? !allowed.includes(sourceId) : sourceId !== scalar) {
+        throw new OperationError('permission_denied', `source '${sourceId}' is outside your read authority`);
+      }
+    }
+  }
+  return sourceId;
+}
+
+function strictBase64Image(
+  encoded: string,
+  declaredMime: string,
+  filename: string,
+): { bytes: Buffer; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' } {
+  if (encoded.length === 0 || encoded.length > Math.ceil(OWNED_IMAGE_MAX_BYTES / 3) * 4 + 4) {
+    throw new OperationError('invalid_params', `Image exceeds the ${OWNED_IMAGE_MAX_BYTES}-byte limit`);
+  }
+  if (encoded.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) {
+    throw new OperationError('invalid_params', 'content_base64 is not strict RFC 4648 base64');
+  }
+  const bytes = Buffer.from(encoded, 'base64');
+  if (bytes.length === 0 || bytes.length > OWNED_IMAGE_MAX_BYTES || bytes.toString('base64') !== encoded) {
+    throw new OperationError('invalid_params', 'content_base64 is malformed or exceeds the image limit');
+  }
+
+  let mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+  try {
+    mimeType = sniffContentType(bytes);
+  } catch (err) {
+    throw new OperationError('invalid_params', err instanceof Error ? err.message : String(err));
+  }
+  const expected = IMAGE_EXTENSIONS[extname(filename).toLowerCase()];
+  if (!expected) {
+    throw new OperationError('invalid_params', 'filename extension must be .png, .jpg, .jpeg, or .webp');
+  }
+  if (declaredMime !== mimeType || expected !== mimeType) {
+    throw new OperationError(
+      'invalid_params',
+      `Image signature is ${mimeType}, but mime_type/filename declare ${declaredMime}/${expected}`,
+    );
+  }
+  return { bytes, mimeType };
+}
+
+function toPosix(path: string): string {
+  return sep === '/' ? path : path.split(sep).join('/');
+}
+
+function relativeImageMetadata(
+  pageFile: string,
+  sourceRoot: string,
+  imagePath: string,
+): { image_ref: string; path: string } {
+  const relToPage = toPosix(relative(dirname(pageFile), imagePath));
+  return {
+    image_ref: relToPage.startsWith('.') ? relToPage : `./${relToPage}`,
+    path: toPosix(relative(sourceRoot, imagePath)),
+  };
+}
+
+async function pageTargetOrThrow(ctx: OperationContext, pageSlug: string, sourceId: string) {
+  const page = await ctx.engine.getPage(pageSlug, { sourceId });
+  if (!page) {
+    throw new OperationError('page_not_found', `Page not found in source '${sourceId}': ${pageSlug}`);
+  }
+  const target = await resolvePageWriteTarget(ctx.engine, pageSlug, sourceId);
+  if (!target.ok) {
+    throw new OperationError(
+      'storage_error',
+      `Source '${sourceId}' has no usable Forgejo working tree (${target.skipped})`,
+      'Configure or restore the source local_path, then retry.',
+    );
+  }
+  return { page, target };
+}
+
+function resolveOwnedImageRef(imageRef: string, pageFile: string, sourceRoot: string): string {
+  if (
+    imageRef.length === 0 || imageRef.length > 2048 || imageRef.includes('\0') ||
+    imageRef.includes('\\') || imageRef.includes('?') || imageRef.includes('#') ||
+    isAbsolute(imageRef) || /^[a-z][a-z0-9+.-]*:/i.test(imageRef) ||
+    /%(?:2e|2f|5c)/i.test(imageRef)
+  ) {
+    throw new OperationError('invalid_params', 'image_ref must be a plain path relative to the page');
+  }
+  // `..` is intentionally allowed here because Markdown references are
+  // page-relative (including the production fixture in this feature). The
+  // realpath-aware confinement check below is authoritative and prevents an
+  // escape from the owning source, including through symlinked ancestors.
+  const imagePath = resolve(dirname(pageFile), imageRef);
+  if (!isWriteTargetContained(imagePath, sourceRoot)) {
+    throw new OperationError('permission_denied', 'image_ref escapes the owning source');
+  }
+  return imagePath;
+}
+
+const put_image: Operation = {
+  name: 'put_image',
+  description: 'Store a PNG, JPEG, or WebP image in the owning source repository beside the canonical page namespace. Returns a page-relative Markdown reference and content metadata; identical retries are no-ops.',
+  params: {
+    page_slug: { type: 'string', required: true, description: 'Canonical page slug that owns the image.' },
+    filename: { type: 'string', required: true, description: 'Image filename (.png, .jpg, .jpeg, or .webp); no path components.' },
+    content_base64: { type: 'string', required: true, description: 'Strict base64 image bytes. Maximum decoded size: 8 MiB.' },
+    mime_type: { type: 'string', required: true, enum: ['image/png', 'image/jpeg', 'image/webp'], description: 'Declared MIME type; must match both file extension and magic bytes.' },
+    alt_text: { type: 'string', description: 'Optional Markdown alternative text (maximum 500 characters).' },
+    source_id: { type: 'string', description: 'Single source that owns the page. Defaults to the caller write source.' },
+  },
+  mutating: true,
+  scope: 'write',
+  handler: async (ctx, p) => {
+    const pageSlug = p.page_slug as string;
+    const filename = p.filename as string;
+    const declaredMime = p.mime_type as string;
+    const altText = p.alt_text === undefined ? filename : p.alt_text;
+    if (typeof altText !== 'string' || altText.length > 500 || /[\r\n\[\]]/.test(altText)) {
+      throw new OperationError('invalid_params', 'alt_text must be a single Markdown-safe line of at most 500 characters');
+    }
+    validatePageSlug(pageSlug);
+    validateFilename(filename);
+    if (filename.includes('/') || filename.includes('\\')) {
+      throw new OperationError('invalid_params', 'filename must not contain path components');
+    }
+    enforceSubagentSlugFence(ctx, pageSlug, 'put_image');
+    enforceClientSlugFence(ctx, pageSlug, 'put_image');
+    const sourceId = imageSourceId(ctx, p.source_id, 'write');
+    const { bytes, mimeType } = strictBase64Image(p.content_base64 as string, declaredMime, filename);
+    const { target } = await pageTargetOrThrow(ctx, pageSlug, sourceId);
+    const imagePath = join(target.sourceRoot, 'media', ...pageSlug.split('/'), 'attachments', filename);
+    if (!isWriteTargetContained(imagePath, target.sourceRoot)) {
+      throw new OperationError('permission_denied', 'Image target escapes the owning source');
+    }
+
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    let status: 'created' | 'updated' | 'unchanged' = 'created';
+    if (existsSync(imagePath)) {
+      if (lstatSync(imagePath).isSymbolicLink() || !statSync(imagePath).isFile()) {
+        throw new OperationError('permission_denied', 'Image target is not a regular file');
+      }
+      const previous = readFileSync(imagePath);
+      status = createHash('sha256').update(previous).digest('hex') === sha256 ? 'unchanged' : 'updated';
+    }
+
+    if (!ctx.dryRun && status !== 'unchanged') {
+      const dir = dirname(imagePath);
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+      if (!isWriteTargetContained(imagePath, target.sourceRoot)) {
+        throw new OperationError('permission_denied', 'Image target escaped through a symlinked directory');
+      }
+      const tmp = `${imagePath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+      try {
+        writeFileSync(tmp, bytes);
+        renameSync(tmp, imagePath);
+      } catch (err) {
+        try { if (existsSync(tmp)) unlinkSync(tmp); } catch { /* best effort */ }
+        throw err;
+      }
+      try {
+        if (isDurabilityHardened(target.writeRoot)) {
+          commitWriteThroughFile(target.writeRoot, imagePath, `${pageSlug} image ${filename}`);
+        }
+      } catch { /* same best-effort commit posture as put_page */ }
+    }
+
+    const refs = relativeImageMetadata(target.filePath, target.sourceRoot, imagePath);
+    return {
+      status: ctx.dryRun ? 'dry_run' : status,
+      source_id: sourceId,
+      page_slug: pageSlug,
+      filename,
+      ...refs,
+      alt_text: altText,
+      markdown_reference: `![${altText}](${refs.image_ref})`,
+      mime_type: mimeType,
+      size_bytes: bytes.length,
+      sha256,
+    };
+  },
+};
+
+const get_image: Operation = {
+  name: 'get_image',
+  description: 'Resolve an image reference relative to its canonical page and return the real pixels as an MCP image content block plus small text metadata. The resolved file must remain inside the same source repository.',
+  params: {
+    page_slug: { type: 'string', required: true, description: 'Canonical page slug that owns or references the image.' },
+    image_ref: { type: 'string', required: true, description: 'Markdown image path relative to the canonical page file. Bounded parent segments are allowed; source escape is refused.' },
+    source_id: { type: 'string', description: 'Single source that owns the page. Defaults to the caller read source.' },
+  },
+  scope: 'read',
+  handler: async (ctx, p) => {
+    const pageSlug = p.page_slug as string;
+    const imageRef = p.image_ref as string;
+    validatePageSlug(pageSlug);
+    const sourceId = imageSourceId(ctx, p.source_id, 'read');
+    const { page, target } = await pageTargetOrThrow(ctx, pageSlug, sourceId);
+    const excludePrivate = await resolveExcludePrivatePages(ctx.engine, ctx.remote);
+    if (excludePrivate && isPrivatePage(page.frontmatter)) {
+      throw new OperationError('page_not_found', `Page not found in source '${sourceId}': ${pageSlug}`);
+    }
+    const imagePath = resolveOwnedImageRef(imageRef, target.filePath, target.sourceRoot);
+    if (!existsSync(imagePath) || lstatSync(imagePath).isSymbolicLink() || !statSync(imagePath).isFile()) {
+      throw new OperationError('not_found', 'Image not found in the owning source');
+    }
+    const stat = statSync(imagePath);
+    if (stat.size > OWNED_IMAGE_MAX_BYTES) {
+      throw new OperationError('invalid_params', `Image exceeds the ${OWNED_IMAGE_MAX_BYTES}-byte read limit`);
+    }
+    const bytes = readFileSync(imagePath);
+    if (bytes.length > OWNED_IMAGE_MAX_BYTES) {
+      throw new OperationError('invalid_params', `Image exceeds the ${OWNED_IMAGE_MAX_BYTES}-byte read limit`);
+    }
+    let mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+    try {
+      mimeType = sniffContentType(bytes);
+    } catch (err) {
+      throw new OperationError('invalid_params', err instanceof Error ? err.message : String(err));
+    }
+    const expected = IMAGE_EXTENSIONS[extname(imagePath).toLowerCase()];
+    if (expected !== mimeType) {
+      throw new OperationError('invalid_params', 'Image extension does not match its actual signature');
+    }
+    const refs = relativeImageMetadata(target.filePath, target.sourceRoot, imagePath);
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    return nativeImageResult({
+      source_id: sourceId,
+      page_slug: pageSlug,
+      ...refs,
+      mime_type: mimeType,
+      size_bytes: bytes.length,
+      sha256,
+    }, { bytes, mimeType });
+  },
+};
 
 // --- v0.36 Phase 2: search_by_image (image-as-query) ---
 
@@ -191,4 +478,4 @@ async function getRemoteMaxBytes(engine: BrainEngine): Promise<number> {
   }
 }
 
-export const imageOperations: Operation[] = [search_by_image];
+export const imageOperations: Operation[] = [put_image, get_image, search_by_image];

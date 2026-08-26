@@ -196,7 +196,7 @@ export async function isWriteThroughDisabled(engine: BrainEngine): Promise<boole
 
 /** Resolved disk target for a page's canonical markdown artifact. */
 export type PageWriteTarget =
-  | { ok: true; filePath: string; writeRoot: string }
+  | { ok: true; filePath: string; writeRoot: string; sourceRoot: string }
   | { ok: false; skipped: 'no_repo_configured' | 'repo_not_found' | 'source_repo_belongs_to_other_source' | 'path_escapes_source_root' };
 
 /**
@@ -242,6 +242,7 @@ export async function resolvePageWriteTarget(
 ): Promise<PageWriteTarget> {
   let filePath: string;
   let writeRoot: string;
+  let sourceRoot: string;
   const srcRows = await engine.executeRaw<{ local_path: string | null }>(
     `SELECT local_path FROM sources WHERE id = $1`,
     [sourceId],
@@ -269,6 +270,7 @@ export async function resolvePageWriteTarget(
       ? resolveSourceLocalFilePath(sourceLocalPath, recordedPath) ?? join(sourceLocalPath, `${slug}.md`)
       : join(sourceLocalPath, recordedPathFromFileUri(recordedUri, sourceLocalPath) ?? `${slug}.md`); // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- result passes isWriteTargetContained before any write (#4204/#4289 guard)
     writeRoot = sourceLocalPath;
+    sourceRoot = sourceLocalPath;
   } else {
     const repoPath = await engine.getConfig('sync.repo_path');
     if (!repoPath) {
@@ -290,6 +292,7 @@ export async function resolvePageWriteTarget(
     const knownPath = recordedPath ?? recordedPathFromFileUri(recordedUri, pageRoot);
     filePath = knownPath ? join(pageRoot, knownPath) : resolvePageFilePath(repoPath, slug, sourceId);
     writeRoot = repoPath;
+    sourceRoot = pageRoot;
   }
 
   // Defense-in-depth (#1647-slug / codex #6): confirm the computed file path
@@ -297,11 +300,11 @@ export async function resolvePageWriteTarget(
   // already rejects `..`/backslash/control/%2e in the slug at write time, so
   // this guards a pre-existing hostile row or a symlinked intermediate dir
   // under the source tree from escaping to an arbitrary filesystem location.
-  if (!isWriteTargetContained(filePath, writeRoot)) {
+  if (!isWriteTargetContained(filePath, sourceRoot)) {
     return { ok: false, skipped: 'path_escapes_source_root' };
   }
 
-  return { ok: true, filePath, writeRoot };
+  return { ok: true, filePath, writeRoot, sourceRoot };
 }
 
 /**
