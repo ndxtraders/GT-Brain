@@ -1,15 +1,9 @@
 /**
- * Pin for `getStatus` honoring `any_of` auth alternatives (src/commands/integrations.ts).
+ * Pin for `getStatus` honoring named secret alternatives.
  *
- * The flat frontmatter `secrets:` list conflates alternative auth paths: an any_of
- * recipe lists CLAWVISOR_URL, CLAWVISOR_AGENT_TOKEN, GOOGLE_CLIENT_ID and
- * GOOGLE_CLIENT_SECRET, but the user only needs ONE path (Option A ClawVisor OR
- * Option B Google). The old all-secrets-required check reported a correctly
- * configured single-path user as "available", contradicting `gbrain features`,
- * which already treats these as any-of. getStatus now honors the recipe's own
- * any_of health check.
- *
- * Recipes WITHOUT an any_of group must keep the original all-secrets-required rule.
+ * A recipe can require shared secrets and offer several provider groups. One complete
+ * group configures the provider choice. Partial groups do not. Recipes without named
+ * groups keep the original all-secrets-required rule.
  */
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'fs';
@@ -30,6 +24,7 @@ const recipe = (id: string) => {
 const CLEARED: Record<string, undefined> = {
   CLAWVISOR_URL: undefined, CLAWVISOR_AGENT_TOKEN: undefined, GOOGLE_CLIENT_ID: undefined,
   GOOGLE_CLIENT_SECRET: undefined, X_HANDLE: undefined, X_API_BEARER_TOKEN: undefined,
+  XQUIK_API_KEY: undefined,
 };
 
 describe('getStatus honors any_of auth alternatives', () => {
@@ -50,21 +45,25 @@ describe('getStatus honors any_of auth alternatives', () => {
   });
 
   test('calendar-to-brain: Google path (Option B) alone → configured', async () => {
-    await withEnv({ ...CLEARED, GOOGLE_CLIENT_ID: 'gid' }, () => {
+    await withEnv({
+      ...CLEARED,
+      GOOGLE_CLIENT_ID: 'gid',
+      GOOGLE_CLIENT_SECRET: 'secret',
+    }, () => {
       expect(getStatus(recipe('calendar-to-brain'))).toBe('configured');
     });
   });
 });
 
-describe('getStatus keeps all-secrets rule for non-any_of recipes', () => {
-  test('x-to-brain: partial secrets → available', async () => {
+describe('getStatus keeps shared secrets mandatory', () => {
+  test('x-to-brain: provider secret without shared handle → available', async () => {
     await withEnv({ ...CLEARED, X_API_BEARER_TOKEN: 'tok' }, () => {
       // X_HANDLE still missing
       expect(getStatus(recipe('x-to-brain'))).toBe('available');
     });
   });
 
-  test('x-to-brain: all secrets → configured', async () => {
+  test('x-to-brain: complete X API group and shared handle → configured', async () => {
     await withEnv({ ...CLEARED, X_API_BEARER_TOKEN: 'tok', X_HANDLE: 'me' }, () => {
       expect(getStatus(recipe('x-to-brain'))).toBe('configured');
     });
